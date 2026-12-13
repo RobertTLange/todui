@@ -74,6 +74,10 @@ todui session rename writing-sprint --to writing-retreat
 # Set, then print, the overview's general notes.
 todui notes --set "Call the printer shop"
 todui notes
+# Schedule a todo with a due date and focus block.
+todui add "Prep demo" --session writing-sprint --due today --start 14:00 --end 14:30
+# Start, inspect, or pause the Pomodoro timer from the CLI.
+todui pomodoro start --kind focus --session writing-sprint --json
 ```
 
 CLI todo mutations default to agent provenance. Pass `--human` on `add` or `done` when the action should be recorded as human-authored.

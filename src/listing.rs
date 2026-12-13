@@ -1,11 +1,12 @@
-//! Output of `todui list`: JSON for programs (sessions and todos with ids), or one
-//! tab-separated row per todo for people and shell pipelines.
+//! Output of `todui list`: JSON for programs (sessions, todos with ids, and
+//! active pomodoro), or one tab-separated row per todo for shell pipelines.
 
 use std::io::Write;
 
 use serde::Serialize;
 
 use crate::db::listing::{ListedSession, ListedTodo};
+use crate::domain::pomodoro::{PomodoroRun, remaining_seconds};
 use crate::domain::todo::{TodoActorKind, TodoStatus};
 use crate::error::Result;
 
@@ -29,6 +30,10 @@ struct TodoJson<'a> {
     title: &'a str,
     notes: &'a str,
     repo: Option<&'a str>,
+    due_at: Option<i64>,
+    scheduled_start: Option<i64>,
+    scheduled_end: Option<i64>,
+    event_ref: Option<&'a str>,
     status: &'static str,
     position: i64,
     created_at: i64,
@@ -38,9 +43,25 @@ struct TodoJson<'a> {
 }
 
 #[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PomodoroJson<'a> {
+    pub id: i64,
+    pub kind: &'static str,
+    pub state: &'static str,
+    pub planned_seconds: i64,
+    pub started_at: i64,
+    pub paused_at: Option<i64>,
+    pub accumulated_pause: i64,
+    pub remaining_seconds: i64,
+    pub session: Option<&'a str>,
+    pub todo_id: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
 struct ListingJson<'a> {
     sessions: Vec<SessionJson<'a>>,
     todos: Vec<TodoJson<'a>>,
+    pomodoro: Option<PomodoroJson<'a>>,
 }
 
 fn status_word(status: TodoStatus) -> &'static str {
@@ -70,6 +91,10 @@ fn todo_json(listed: &ListedTodo) -> TodoJson<'_> {
         title: &todo.title,
         notes: &todo.notes,
         repo: todo.repo.as_deref(),
+        due_at: todo.due_at,
+        scheduled_start: todo.scheduled_start,
+        scheduled_end: todo.scheduled_end,
+        event_ref: todo.event_ref.as_deref(),
         status: status_word(todo.status),
         position: todo.position,
         created_at: todo.created_at,
@@ -79,15 +104,48 @@ fn todo_json(listed: &ListedTodo) -> TodoJson<'_> {
     }
 }
 
-/// `{"sessions": [...], "todos": [...]}` on one line.
+pub fn pomodoro_json<'a>(
+    run: &PomodoroRun,
+    session_slug: Option<&'a str>,
+    now: i64,
+) -> PomodoroJson<'a> {
+    PomodoroJson {
+        id: run.id,
+        kind: run.kind.as_str(),
+        state: run.state.as_str(),
+        planned_seconds: run.planned_seconds,
+        started_at: run.started_at,
+        paused_at: run.paused_at,
+        accumulated_pause: run.accumulated_pause,
+        remaining_seconds: remaining_seconds(run, now),
+        session: session_slug,
+        todo_id: run.todo_id,
+    }
+}
+
+pub fn write_pomodoro_json<W: Write>(
+    writer: &mut W,
+    run: Option<(&PomodoroRun, Option<&str>)>,
+    now: i64,
+) -> Result<()> {
+    let value = run.map(|(r, slug)| pomodoro_json(r, slug, now));
+    let text = serde_json::to_string(&value).map_err(std::io::Error::other)?;
+    writeln!(writer, "{text}")?;
+    Ok(())
+}
+
+/// `{"sessions": [...], "todos": [...], "pomodoro": ...}` on one line.
 pub fn write_json<W: Write>(
     writer: &mut W,
     sessions: &[ListedSession],
     todos: &[ListedTodo],
+    pomodoro: Option<(&PomodoroRun, Option<&str>)>,
+    now: i64,
 ) -> Result<()> {
     let listing = ListingJson {
         sessions: sessions.iter().map(session_json).collect(),
         todos: todos.iter().map(todo_json).collect(),
+        pomodoro: pomodoro.map(|(r, slug)| pomodoro_json(r, slug, now)),
     };
     let text = serde_json::to_string(&listing).map_err(std::io::Error::other)?;
     writeln!(writer, "{text}")?;

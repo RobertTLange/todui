@@ -479,9 +479,11 @@ pub(crate) fn create_revision_snapshot(
 
     transaction.execute(
         "INSERT INTO session_revision_todos (
-            revision_id, todo_id, title, notes, repo, created_by_kind, completed_by_kind, status, position, created_at, updated_at, completed_at
+            revision_id, todo_id, title, notes, repo, due_at, scheduled_start, scheduled_end, event_ref,
+            created_by_kind, completed_by_kind, status, position, created_at, updated_at, completed_at
          )
-         SELECT ?1, id, title, notes, repo, created_by_kind, completed_by_kind, status, position, created_at, updated_at, completed_at
+         SELECT ?1, id, title, notes, repo, due_at, scheduled_start, scheduled_end, event_ref,
+                created_by_kind, completed_by_kind, status, position, created_at, updated_at, completed_at
          FROM todos
          WHERE session_id = ?2
          ORDER BY position",

@@ -2,7 +2,7 @@ use rusqlite::Connection;
 
 use crate::error::Result;
 
-pub const LATEST_USER_VERSION: i32 = 6;
+pub const LATEST_USER_VERSION: i32 = 7;
 
 const MIGRATION_V1_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS sessions (
@@ -169,6 +169,18 @@ SET completed_by_kind = CASE
 END;
 "#;
 
+const MIGRATION_V7_SQL: &str = r#"
+ALTER TABLE todos ADD COLUMN due_at INTEGER;
+ALTER TABLE todos ADD COLUMN scheduled_start INTEGER;
+ALTER TABLE todos ADD COLUMN scheduled_end INTEGER;
+ALTER TABLE todos ADD COLUMN event_ref TEXT;
+
+ALTER TABLE session_revision_todos ADD COLUMN due_at INTEGER;
+ALTER TABLE session_revision_todos ADD COLUMN scheduled_start INTEGER;
+ALTER TABLE session_revision_todos ADD COLUMN scheduled_end INTEGER;
+ALTER TABLE session_revision_todos ADD COLUMN event_ref TEXT;
+"#;
+
 pub fn apply(connection: &Connection, current_version: i32) -> Result<()> {
     if current_version < 1 {
         connection.execute_batch(MIGRATION_V1_SQL)?;
@@ -193,6 +205,10 @@ pub fn apply(connection: &Connection, current_version: i32) -> Result<()> {
     if current_version < 6 {
         connection.execute_batch(MIGRATION_V6_SQL)?;
         connection.pragma_update(None, "user_version", 6)?;
+    }
+    if current_version < 7 {
+        connection.execute_batch(MIGRATION_V7_SQL)?;
+        connection.pragma_update(None, "user_version", 7)?;
     }
 
     Ok(())

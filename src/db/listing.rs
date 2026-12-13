@@ -68,6 +68,7 @@ impl Database {
         }
         let mut statement = self.connection.prepare(
             "SELECT todos.id, todos.session_id, todos.title, todos.notes, todos.repo,
+                    todos.due_at, todos.scheduled_start, todos.scheduled_end, todos.event_ref,
                     todos.created_by_kind, todos.completed_by_kind, todos.status, todos.position,
                     todos.created_at, todos.updated_at, todos.completed_at, sessions.slug
              FROM todos
@@ -79,7 +80,7 @@ impl Database {
         let rows = statement.query_map(params![session_name, open_only], |row| {
             Ok(ListedTodo {
                 todo: map_todo(row)?,
-                session_name: row.get(12)?,
+                session_name: row.get(16)?,
             })
         })?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)

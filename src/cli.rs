@@ -7,11 +7,15 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::config;
 use crate::db::Database;
-use crate::domain::todo::{TodoActorKind, TodoStatus};
+use crate::domain::pomodoro::PomodoroKind;
+use crate::domain::todo::{TodoActorKind, TodoSchedule, TodoStatus};
 use crate::error::{AppError, Result};
 use crate::export::markdown::{self, MarkdownOptions};
 use crate::listing;
-use crate::timestamp::{format_export_local, now_utc_timestamp};
+use crate::timestamp::{
+    DateOnlyDefault, current_local_offset, format_export_local, now_utc_timestamp,
+    parse_timestamp_input,
+};
 use crate::tui;
 
 const CLI_LONG_ABOUT: &str = "Manage session-based todo lists from the CLI or full-screen TUI.\n\nRun `todui` without a subcommand to open the session overview. Use `resume` to jump straight into a session, `session` to manage sessions and history, `repo` to search todos by GitHub repository, and `export md` to write a markdown snapshot.\n\nAutomation recipes:\n  List sessions: `todui session list`\n  Add a todo with kwargs: `todui add \"Draft spec\" --session writing-sprint --note \"cover CLI\" --repo @exampleorg/todui-keymove`\n  Search todos by repo: `todui repo https://github.com/ExampleOrg/todui-keymove`\n  List sessions and todos with ids as JSON: `todui list --json --session writing-sprint`\n  Reorder a todo: `todui move 7 --to 1 --session writing-sprint`\n  Inspect todo titles and notes from the CLI: `todui export md writing-sprint --include-notes`\n  Open a session interactively: `todui resume writing-sprint`\n\nNotes:\n  CLI todo mutations default to agent provenance; pass `--human` to override.\n  `session list` prints tab-separated rows.\n  `repo` prints one matching todo per tab-separated row.\n  `add` prints the new todo id on stdout.\n  There is no dedicated `todo show <id>` command; use `export md`, `repo`, or `resume` for inspection.";
@@ -89,6 +93,17 @@ pub enum Command {
         repo: Option<String>,
         #[arg(
             long,
+            help = "Optional due time (unix seconds, RFC3339, YYYY-MM-DD, HH:MM, today, tomorrow, +Nd)"
+        )]
+        due: Option<String>,
+        #[arg(long, help = "Optional scheduled focus-block start time")]
+        start: Option<String>,
+        #[arg(long, help = "Optional scheduled focus-block end time")]
+        end: Option<String>,
+        #[arg(long = "event-ref", help = "Optional linked calendar event reference")]
+        event_ref: Option<String>,
+        #[arg(
+            long,
             conflicts_with = "human",
             help = "Record this todo as agent-authored"
         )]
@@ -141,6 +156,38 @@ pub enum Command {
         repo: Option<String>,
         #[arg(long = "clear-repo", help = "Remove the todo GitHub repo override")]
         clear_repo: bool,
+        #[arg(long, conflicts_with = "clear_due", help = "Set the todo due time")]
+        due: Option<String>,
+        #[arg(long = "clear-due", help = "Remove the todo due time")]
+        clear_due: bool,
+        #[arg(
+            long,
+            conflicts_with = "clear_schedule",
+            help = "Set the todo scheduled start time"
+        )]
+        start: Option<String>,
+        #[arg(
+            long,
+            conflicts_with = "clear_schedule",
+            help = "Set the todo scheduled end time"
+        )]
+        end: Option<String>,
+        #[arg(
+            long = "clear-schedule",
+            help = "Remove the todo scheduled start and end times"
+        )]
+        clear_schedule: bool,
+        #[arg(
+            long = "event-ref",
+            conflicts_with = "clear_event_ref",
+            help = "Set the linked calendar event reference"
+        )]
+        event_ref: Option<String>,
+        #[arg(
+            long = "clear-event-ref",
+            help = "Remove the linked calendar event reference"
+        )]
+        clear_event_ref: bool,
     },
     #[command(about = "Mark a todo as done")]
     Done {
@@ -226,6 +273,11 @@ pub enum Command {
     Export {
         #[command(subcommand)]
         command: ExportCommand,
+    },
+    #[command(about = "Control the built-in Pomodoro timer")]
+    Pomodoro {
+        #[command(subcommand)]
+        command: PomodoroCommand,
     },
 }
 
@@ -315,6 +367,78 @@ pub enum ExportCommand {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Default)]
+pub enum PomodoroKindArg {
+    #[default]
+    Focus,
+    #[value(name = "short-break")]
+    ShortBreak,
+    #[value(name = "long-break")]
+    LongBreak,
+}
+
+impl Display for PomodoroKindArg {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Focus => formatter.write_str("focus"),
+            Self::ShortBreak => formatter.write_str("short-break"),
+            Self::LongBreak => formatter.write_str("long-break"),
+        }
+    }
+}
+
+impl From<PomodoroKindArg> for PomodoroKind {
+    fn from(value: PomodoroKindArg) -> Self {
+        match value {
+            PomodoroKindArg::Focus => Self::Focus,
+            PomodoroKindArg::ShortBreak => Self::ShortBreak,
+            PomodoroKindArg::LongBreak => Self::LongBreak,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PomodoroCommand {
+    #[command(about = "Show the active Pomodoro timer, if any")]
+    Status {
+        #[arg(long, help = "Print the active timer (or null) as JSON")]
+        json: bool,
+    },
+    #[command(about = "Start a Pomodoro timer")]
+    Start {
+        #[arg(long, default_value_t = PomodoroKindArg::Focus, help = "Timer kind")]
+        kind: PomodoroKindArg,
+        #[arg(long, help = "Override duration in minutes")]
+        minutes: Option<u16>,
+        #[arg(long, help = "Optional session to link to this timer")]
+        session: Option<String>,
+        #[arg(long, help = "Optional todo id to link to this timer")]
+        todo: Option<i64>,
+        #[arg(long, help = "Print the started timer as JSON")]
+        json: bool,
+    },
+    #[command(about = "Pause the active Pomodoro timer")]
+    Pause {
+        #[arg(long, help = "Print the paused timer as JSON")]
+        json: bool,
+    },
+    #[command(about = "Resume a paused Pomodoro timer")]
+    Resume {
+        #[arg(long, help = "Print the resumed timer as JSON")]
+        json: bool,
+    },
+    #[command(about = "Complete the active Pomodoro timer")]
+    Complete {
+        #[arg(long, help = "Print the completed timer as JSON")]
+        json: bool,
+    },
+    #[command(about = "Cancel the active Pomodoro timer")]
+    Cancel {
+        #[arg(long, help = "Print the cancelled timer as JSON")]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Default)]
 pub enum ExportFormat {
     #[default]
     Gfm,
@@ -392,17 +516,32 @@ fn execute_with_runner<W: Write>(
             session,
             note,
             repo,
+            due,
+            start,
+            end,
+            event_ref,
             agent,
             human,
         }) => {
+            let now = now_utc_timestamp();
+            let offset = current_local_offset();
             let session_name = database.resolve_session_name(session.as_deref())?;
-            let todo = database.add_todo_with_actor(
+            let schedule = parse_add_schedule(
+                due.as_deref(),
+                start.as_deref(),
+                end.as_deref(),
+                event_ref,
+                now,
+                offset,
+            )?;
+            let todo = database.add_todo_with_details(
                 &session_name,
                 &title,
                 note.as_deref().unwrap_or(""),
                 repo.as_deref(),
+                &schedule,
                 cli_actor_kind(agent, human),
-                now_utc_timestamp(),
+                now,
             )?;
             writeln!(writer, "{}", todo.id)?;
             Ok(())
@@ -420,6 +559,13 @@ fn execute_with_runner<W: Write>(
             clear_note,
             repo,
             clear_repo,
+            due,
+            clear_due,
+            start,
+            end,
+            clear_schedule,
+            event_ref,
+            clear_event_ref,
         }) => handle_edit_command(
             database,
             writer,
@@ -431,6 +577,13 @@ fn execute_with_runner<W: Write>(
                 clear_note,
                 repo,
                 clear_repo,
+                due,
+                clear_due,
+                start,
+                end,
+                clear_schedule,
+                event_ref,
+                clear_event_ref,
             },
         ),
         Some(Command::Done {
@@ -467,7 +620,21 @@ fn execute_with_runner<W: Write>(
         }) => {
             let todos = database.list_todos_with_sessions(session.as_deref(), open_only)?;
             if json {
-                listing::write_json(writer, &database.list_sessions_with_counts()?, &todos)
+                let now = now_utc_timestamp();
+                let active_pomodoro = database.resolve_active_pomodoro(now)?;
+                let pomodoro_slug = match active_pomodoro.as_ref().and_then(|run| run.session_id) {
+                    Some(id) => database.get_session_slug_by_id(id)?,
+                    None => None,
+                };
+                listing::write_json(
+                    writer,
+                    &database.list_sessions_with_counts()?,
+                    &todos,
+                    active_pomodoro
+                        .as_ref()
+                        .map(|run| (run, pomodoro_slug.as_deref())),
+                    now,
+                )
             } else {
                 listing::write_rows(writer, &todos)
             }
@@ -520,6 +687,9 @@ fn execute_with_runner<W: Write>(
             Ok(())
         }
         Some(Command::Export { command }) => handle_export_command(database, writer, command),
+        Some(Command::Pomodoro { command }) => {
+            handle_pomodoro_command(database, config, writer, command)
+        }
         None => runner.run_overview(database, config),
     }
 }
@@ -684,6 +854,55 @@ struct TodoEditChanges {
     clear_note: bool,
     repo: Option<String>,
     clear_repo: bool,
+    due: Option<String>,
+    clear_due: bool,
+    start: Option<String>,
+    end: Option<String>,
+    clear_schedule: bool,
+    event_ref: Option<String>,
+    clear_event_ref: bool,
+}
+
+fn parse_add_schedule(
+    due: Option<&str>,
+    start: Option<&str>,
+    end: Option<&str>,
+    event_ref: Option<String>,
+    now: i64,
+    offset: time::UtcOffset,
+) -> Result<TodoSchedule> {
+    let due_at = due
+        .map(|raw| parse_timestamp_input(raw, now, offset, DateOnlyDefault::EndOfDay))
+        .transpose()?;
+    let scheduled_start = start
+        .map(|raw| parse_timestamp_input(raw, now, offset, DateOnlyDefault::StartOfWorkday))
+        .transpose()?;
+    let scheduled_end = match end {
+        Some(raw) => Some(parse_timestamp_input(
+            raw,
+            now,
+            offset,
+            DateOnlyDefault::StartOfWorkday,
+        )?),
+        None => scheduled_start.map(|s| s + 1800),
+    };
+    if let (Some(s), Some(e)) = (scheduled_start, scheduled_end)
+        && e <= s
+    {
+        return Err(AppError::InvalidCommandUsage(
+            "scheduled end must be after scheduled start",
+        ));
+    }
+    let clean_ref = event_ref.and_then(|r| {
+        let trimmed = r.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    });
+    Ok(TodoSchedule {
+        due_at,
+        scheduled_start,
+        scheduled_end,
+        event_ref: clean_ref,
+    })
 }
 
 fn handle_edit_command<W: Write>(
@@ -698,12 +917,21 @@ fn handle_edit_command<W: Write>(
         && !changes.clear_note
         && changes.repo.is_none()
         && !changes.clear_repo
+        && changes.due.is_none()
+        && !changes.clear_due
+        && changes.start.is_none()
+        && changes.end.is_none()
+        && !changes.clear_schedule
+        && changes.event_ref.is_none()
+        && !changes.clear_event_ref
     {
         return Err(AppError::InvalidCommandUsage(
-            "edit requires --title, --note, --clear-note, --repo, or --clear-repo",
+            "edit requires --title, --note, --clear-note, --repo, or --clear-repo (or a schedule/due/event-ref flag)",
         ));
     }
 
+    let now = now_utc_timestamp();
+    let offset = current_local_offset();
     let current = database.get_todo(todo_id)?;
     let next_title = changes.title.unwrap_or(current.title);
     let next_notes = if changes.clear_note {
@@ -718,20 +946,205 @@ fn handle_edit_command<W: Write>(
     } else {
         current.repo
     };
+    let next_due = if changes.clear_due {
+        None
+    } else if let Some(raw) = changes.due.as_deref() {
+        Some(parse_timestamp_input(
+            raw,
+            now,
+            offset,
+            DateOnlyDefault::EndOfDay,
+        )?)
+    } else {
+        current.due_at
+    };
+    let (next_start, next_end) = if changes.clear_schedule {
+        (None, None)
+    } else {
+        let start = match changes.start.as_deref() {
+            Some(raw) => Some(parse_timestamp_input(
+                raw,
+                now,
+                offset,
+                DateOnlyDefault::StartOfWorkday,
+            )?),
+            None => current.scheduled_start,
+        };
+        let end = match changes.end.as_deref() {
+            Some(raw) => Some(parse_timestamp_input(
+                raw,
+                now,
+                offset,
+                DateOnlyDefault::StartOfWorkday,
+            )?),
+            None if changes.start.is_some() && current.scheduled_end.is_none() => {
+                start.map(|s| s + 1800)
+            }
+            None => current.scheduled_end,
+        };
+        if let (Some(s), Some(e)) = (start, end)
+            && e <= s
+        {
+            return Err(AppError::InvalidCommandUsage(
+                "scheduled end must be after scheduled start",
+            ));
+        }
+        (start, end)
+    };
+    let next_event_ref = if changes.clear_event_ref {
+        None
+    } else if let Some(raw) = changes.event_ref {
+        let trimmed = raw.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    } else {
+        current.event_ref
+    };
     if next_title.trim().is_empty() {
         return Err(AppError::InvalidCommandUsage("title cannot be empty"));
     }
 
-    let todo = database.update_todo(
+    let schedule = TodoSchedule {
+        due_at: next_due,
+        scheduled_start: next_start,
+        scheduled_end: next_end,
+        event_ref: next_event_ref,
+    };
+    let todo = database.update_todo_with_schedule(
         todo_id,
         session.as_deref(),
         &next_title,
         &next_notes,
         next_repo.as_deref(),
-        now_utc_timestamp(),
+        &schedule,
+        now,
     )?;
     writeln!(writer, "{}\tedited", todo.id)?;
     Ok(())
+}
+
+fn handle_pomodoro_command<W: Write>(
+    database: &mut Database,
+    config: &config::Config,
+    writer: &mut W,
+    command: PomodoroCommand,
+) -> Result<()> {
+    let now = now_utc_timestamp();
+    match command {
+        PomodoroCommand::Status { json } => {
+            let active = database.resolve_active_pomodoro(now)?;
+            write_pomodoro_output(database, writer, active.as_ref(), now, json)
+        }
+        PomodoroCommand::Start {
+            kind,
+            minutes,
+            session,
+            todo,
+            json,
+        } => {
+            // Auto-complete any expired timer before attempting to start a new one.
+            let _ = database.resolve_active_pomodoro(now)?;
+            let pomodoro_kind: PomodoroKind = kind.into();
+            let mins = minutes.unwrap_or(match pomodoro_kind {
+                PomodoroKind::Focus => config.pomodoro.focus_minutes,
+                PomodoroKind::ShortBreak => config.pomodoro.short_break_minutes,
+                PomodoroKind::LongBreak => config.pomodoro.long_break_minutes,
+            });
+            if mins == 0 {
+                return Err(AppError::InvalidCommandUsage(
+                    "pomodoro minutes must be at least 1",
+                ));
+            }
+            let (session_id, todo_id) = match (session.as_deref(), todo) {
+                (Some(slug), Some(tid)) => {
+                    let s = database.get_session_by_name(slug)?;
+                    let t = database.get_todo(tid)?;
+                    if t.session_id != s.id {
+                        return Err(AppError::TodoSessionMismatch {
+                            todo_id: tid,
+                            session: slug.to_string(),
+                        });
+                    }
+                    (Some(s.id), Some(t.id))
+                }
+                (Some(slug), None) => (Some(database.get_session_by_name(slug)?.id), None),
+                (None, Some(tid)) => {
+                    let t = database.get_todo(tid)?;
+                    (Some(t.session_id), Some(t.id))
+                }
+                (None, None) => (None, None),
+            };
+            let run = database.start_pomodoro_linked(
+                pomodoro_kind,
+                i64::from(mins) * 60,
+                session_id,
+                todo_id,
+                now,
+            )?;
+            write_pomodoro_output(database, writer, Some(&run), now, json)
+        }
+        PomodoroCommand::Pause { json } => {
+            let active = database
+                .resolve_active_pomodoro(now)?
+                .ok_or(AppError::NoActivePomodoro)?;
+            let run = database.pause_pomodoro(active.id, now)?;
+            write_pomodoro_output(database, writer, Some(&run), now, json)
+        }
+        PomodoroCommand::Resume { json } => {
+            let active = database
+                .resolve_active_pomodoro(now)?
+                .ok_or(AppError::NoActivePomodoro)?;
+            let run = database.resume_pomodoro(active.id, now)?;
+            write_pomodoro_output(database, writer, Some(&run), now, json)
+        }
+        PomodoroCommand::Complete { json } => {
+            let active = database
+                .resolve_active_pomodoro(now)?
+                .ok_or(AppError::NoActivePomodoro)?;
+            let run = database.complete_pomodoro(active.id, now)?;
+            write_pomodoro_output(database, writer, Some(&run), now, json)
+        }
+        PomodoroCommand::Cancel { json } => {
+            let active = database
+                .resolve_active_pomodoro(now)?
+                .ok_or(AppError::NoActivePomodoro)?;
+            let run = database.cancel_pomodoro(active.id, now)?;
+            write_pomodoro_output(database, writer, Some(&run), now, json)
+        }
+    }
+}
+
+fn write_pomodoro_output<W: Write>(
+    database: &Database,
+    writer: &mut W,
+    run: Option<&crate::domain::pomodoro::PomodoroRun>,
+    now: i64,
+    json: bool,
+) -> Result<()> {
+    let slug = match run.and_then(|r| r.session_id) {
+        Some(id) => database.get_session_slug_by_id(id)?,
+        None => None,
+    };
+    if json {
+        listing::write_pomodoro_json(writer, run.map(|r| (r, slug.as_deref())), now)
+    } else if let Some(r) = run {
+        let rem = crate::domain::pomodoro::remaining_seconds(r, now);
+        writeln!(
+            writer,
+            "{}\t{}\t{}\t{}s\t{}\t{}",
+            r.id,
+            r.kind.as_str(),
+            r.state.as_str(),
+            rem,
+            slug.as_deref().unwrap_or("-"),
+            r.todo_id
+                .map(|id| id.to_string())
+                .unwrap_or_else(|| String::from("-")),
+        )?;
+        Ok(())
+    } else {
+        writeln!(writer, "idle")?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -991,6 +1404,13 @@ mod execute_tests {
                     clear_note: true,
                     repo: None,
                     clear_repo: false,
+                    due: None,
+                    clear_due: false,
+                    start: None,
+                    end: None,
+                    clear_schedule: false,
+                    event_ref: None,
+                    clear_event_ref: false,
                 }),
             },
         )
@@ -1262,6 +1682,7 @@ mod tests {
                 clear_note,
                 repo,
                 clear_repo,
+                ..
             } => {
                 assert_eq!(todo_id, 7);
                 assert_eq!(session.as_deref(), Some("writing-sprint"));
@@ -1311,6 +1732,149 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn adds_edits_and_lists_schedule_and_pomodoro_via_cli() {
+        use super::execute;
+        use crate::config::Config;
+        use crate::db::Database;
+
+        let (_directory, mut database) = Database::open_temp().expect("database");
+        let config = Config::default();
+        let mut output = Vec::new();
+
+        execute(
+            &mut database,
+            &config,
+            &mut output,
+            parse_from(["todui", "session", "new", "Sprint"]),
+        )
+        .expect("create session");
+        execute(
+            &mut database,
+            &config,
+            &mut output,
+            parse_from([
+                "todui",
+                "add",
+                "Prep demo",
+                "--session",
+                "sprint",
+                "--due",
+                "1796832000",
+                "--start",
+                "1796824800",
+                "--end",
+                "1796826600",
+                "--event-ref",
+                "gcal:evt-1",
+            ]),
+        )
+        .expect("add scheduled todo");
+
+        let mut pomo_out = Vec::new();
+        execute(
+            &mut database,
+            &config,
+            &mut pomo_out,
+            parse_from([
+                "todui",
+                "pomodoro",
+                "start",
+                "--kind",
+                "focus",
+                "--minutes",
+                "25",
+                "--session",
+                "sprint",
+                "--todo",
+                "1",
+                "--json",
+            ]),
+        )
+        .expect("start pomodoro");
+        let pomo_json: serde_json::Value =
+            serde_json::from_slice(&pomo_out).expect("pomodoro json");
+        assert_eq!(pomo_json["kind"], "focus");
+        assert_eq!(pomo_json["state"], "running");
+        assert_eq!(pomo_json["session"], "sprint");
+        assert_eq!(pomo_json["todoId"], 1);
+
+        let mut list_out = Vec::new();
+        execute(
+            &mut database,
+            &config,
+            &mut list_out,
+            parse_from(["todui", "list", "--json"]),
+        )
+        .expect("list json");
+        let listed: serde_json::Value = serde_json::from_slice(&list_out).expect("listing json");
+        assert_eq!(listed["todos"][0]["dueAt"], 1_796_832_000);
+        assert_eq!(listed["todos"][0]["scheduledStart"], 1_796_824_800);
+        assert_eq!(listed["todos"][0]["scheduledEnd"], 1_796_826_600);
+        assert_eq!(listed["todos"][0]["eventRef"], "gcal:evt-1");
+        assert_eq!(listed["pomodoro"]["state"], "running");
+        assert_eq!(listed["pomodoro"]["todoId"], 1);
+
+        // Pause -> resume -> cancel pomodoro
+        let mut step_out = Vec::new();
+        execute(
+            &mut database,
+            &config,
+            &mut step_out,
+            parse_from(["todui", "pomodoro", "pause", "--json"]),
+        )
+        .expect("pause");
+        let paused: serde_json::Value = serde_json::from_slice(&step_out).expect("paused json");
+        assert_eq!(paused["state"], "paused");
+
+        step_out.clear();
+        execute(
+            &mut database,
+            &config,
+            &mut step_out,
+            parse_from(["todui", "pomodoro", "resume", "--json"]),
+        )
+        .expect("resume");
+        let resumed: serde_json::Value = serde_json::from_slice(&step_out).expect("resumed json");
+        assert_eq!(resumed["state"], "running");
+
+        step_out.clear();
+        execute(
+            &mut database,
+            &config,
+            &mut step_out,
+            parse_from(["todui", "pomodoro", "cancel", "--json"]),
+        )
+        .expect("cancel");
+        let cancelled: serde_json::Value =
+            serde_json::from_slice(&step_out).expect("cancelled json");
+        assert_eq!(cancelled["state"], "cancelled");
+
+        // Clear due, schedule, and event-ref
+        step_out.clear();
+        execute(
+            &mut database,
+            &config,
+            &mut step_out,
+            parse_from([
+                "todui",
+                "edit",
+                "1",
+                "--session",
+                "sprint",
+                "--clear-due",
+                "--clear-schedule",
+                "--clear-event-ref",
+            ]),
+        )
+        .expect("clear schedule fields");
+        let updated = database.get_todo(1).expect("todo");
+        assert_eq!(updated.due_at, None);
+        assert_eq!(updated.scheduled_start, None);
+        assert_eq!(updated.scheduled_end, None);
+        assert_eq!(updated.event_ref, None);
     }
 
     #[test]

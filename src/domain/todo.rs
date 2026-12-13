@@ -34,6 +34,14 @@ impl TodoActorKind {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TodoSchedule {
+    pub due_at: Option<i64>,
+    pub scheduled_start: Option<i64>,
+    pub scheduled_end: Option<i64>,
+    pub event_ref: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Todo {
     pub id: i64,
@@ -41,6 +49,10 @@ pub struct Todo {
     pub title: String,
     pub notes: String,
     pub repo: Option<String>,
+    pub due_at: Option<i64>,
+    pub scheduled_start: Option<i64>,
+    pub scheduled_end: Option<i64>,
+    pub event_ref: Option<String>,
     pub created_by_kind: TodoActorKind,
     pub completed_by_kind: Option<TodoActorKind>,
     pub status: TodoStatus,

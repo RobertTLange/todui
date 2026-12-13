@@ -358,6 +358,10 @@ mod tests {
             title: title.to_string(),
             notes: notes.to_string(),
             repo: repo.map(str::to_string),
+            due_at: None,
+            scheduled_start: None,
+            scheduled_end: None,
+            event_ref: None,
             created_by_kind: crate::domain::todo::TodoActorKind::Human,
             completed_by_kind: matches!(status, TodoStatus::Done)
                 .then_some(crate::domain::todo::TodoActorKind::Human),

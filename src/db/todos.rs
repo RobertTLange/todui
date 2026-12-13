@@ -3,7 +3,9 @@ use rusqlite::{OptionalExtension, params};
 use crate::db::Database;
 use crate::db::sessions::create_revision_snapshot;
 use crate::domain::github::normalize_optional_repo;
-use crate::domain::todo::{RepoSource, RepoTodoMatch, Todo, TodoActorKind, TodoStatus};
+use crate::domain::todo::{
+    RepoSource, RepoTodoMatch, Todo, TodoActorKind, TodoSchedule, TodoStatus,
+};
 use crate::error::{AppError, Result};
 
 impl Database {
@@ -27,6 +29,28 @@ impl Database {
         created_by_kind: TodoActorKind,
         now: i64,
     ) -> Result<Todo> {
+        self.add_todo_with_details(
+            session_name,
+            title,
+            notes,
+            repo,
+            &TodoSchedule::default(),
+            created_by_kind,
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_todo_with_details(
+        &mut self,
+        session_name: &str,
+        title: &str,
+        notes: &str,
+        repo: Option<&str>,
+        schedule: &TodoSchedule,
+        created_by_kind: TodoActorKind,
+        now: i64,
+    ) -> Result<Todo> {
         let transaction = self.connection.transaction()?;
         let resolved_repo = normalize_optional_repo(repo)?;
         let session_id = transaction
@@ -46,13 +70,18 @@ impl Database {
 
         transaction.execute(
             "INSERT INTO todos (
-                session_id, title, notes, repo, created_by_kind, completed_by_kind, status, position, created_at, updated_at, completed_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, 'open', ?6, ?7, ?7, NULL)",
+                session_id, title, notes, repo, due_at, scheduled_start, scheduled_end, event_ref,
+                created_by_kind, completed_by_kind, status, position, created_at, updated_at, completed_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, 'open', ?10, ?11, ?11, NULL)",
             params![
                 session_id,
                 title,
                 notes,
                 resolved_repo,
+                schedule.due_at,
+                schedule.scheduled_start,
+                schedule.scheduled_end,
+                schedule.event_ref,
                 created_by_kind.as_str(),
                 position,
                 now
@@ -157,18 +186,36 @@ impl Database {
         repo: Option<&str>,
         now: i64,
     ) -> Result<Todo> {
+        let existing = self.get_todo(todo_id)?;
+        let schedule = TodoSchedule {
+            due_at: existing.due_at,
+            scheduled_start: existing.scheduled_start,
+            scheduled_end: existing.scheduled_end,
+            event_ref: existing.event_ref,
+        };
+        self.update_todo_with_schedule(todo_id, session_name, title, notes, repo, &schedule, now)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_todo_with_schedule(
+        &mut self,
+        todo_id: i64,
+        session_name: Option<&str>,
+        title: &str,
+        notes: &str,
+        repo: Option<&str>,
+        schedule: &TodoSchedule,
+        now: i64,
+    ) -> Result<Todo> {
         let transaction = self.connection.transaction()?;
         let resolved_repo = normalize_optional_repo(repo)?;
-        let (session_id, current_title, current_notes, current_repo): (
-            i64,
-            String,
-            String,
-            Option<String>,
-        ) = transaction
+        let current = transaction
             .query_row(
-                "SELECT session_id, title, notes, repo FROM todos WHERE id = ?1",
+                "SELECT id, session_id, title, notes, repo, due_at, scheduled_start, scheduled_end, event_ref,
+                        created_by_kind, completed_by_kind, status, position, created_at, updated_at, completed_at
+                 FROM todos WHERE id = ?1",
                 [todo_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                map_todo,
             )
             .optional()?
             .ok_or(AppError::TodoNotFound(todo_id))?;
@@ -176,7 +223,7 @@ impl Database {
         if let Some(expected_session_name) = session_name {
             let actual_name: String = transaction.query_row(
                 "SELECT slug FROM sessions WHERE id = ?1",
-                [session_id],
+                [current.session_id],
                 |row| row.get(0),
             )?;
             if actual_name != expected_session_name {
@@ -187,21 +234,40 @@ impl Database {
             }
         }
 
-        if current_title != title || current_notes != notes || current_repo != resolved_repo {
+        if current.title != title
+            || current.notes != notes
+            || current.repo != resolved_repo
+            || current.due_at != schedule.due_at
+            || current.scheduled_start != schedule.scheduled_start
+            || current.scheduled_end != schedule.scheduled_end
+            || current.event_ref != schedule.event_ref
+        {
             transaction.execute(
                 "UPDATE todos
-                 SET title = ?1, notes = ?2, repo = ?3, updated_at = ?4
-                 WHERE id = ?5",
-                params![title, notes, resolved_repo, now, todo_id],
+                 SET title = ?1, notes = ?2, repo = ?3, due_at = ?4,
+                     scheduled_start = ?5, scheduled_end = ?6, event_ref = ?7, updated_at = ?8
+                 WHERE id = ?9",
+                params![
+                    title,
+                    notes,
+                    resolved_repo,
+                    schedule.due_at,
+                    schedule.scheduled_start,
+                    schedule.scheduled_end,
+                    schedule.event_ref,
+                    now,
+                    todo_id
+                ],
             )?;
             transaction.execute(
                 "UPDATE sessions SET updated_at = ?1 WHERE id = ?2",
-                params![now, session_id],
+                params![now, current.session_id],
             )?;
-            let revision = create_revision_snapshot(&transaction, session_id, "todo edited", now)?;
+            let revision =
+                create_revision_snapshot(&transaction, current.session_id, "todo edited", now)?;
             transaction.execute(
                 "UPDATE sessions SET current_revision = ?1 WHERE id = ?2",
-                params![revision.revision_number, session_id],
+                params![revision.revision_number, current.session_id],
             )?;
         }
 
@@ -218,7 +284,8 @@ impl Database {
         let transaction = self.connection.transaction()?;
         let todo = transaction
             .query_row(
-                "SELECT id, session_id, title, notes, repo, created_by_kind, completed_by_kind, status, position, created_at, updated_at, completed_at
+                "SELECT id, session_id, title, notes, repo, due_at, scheduled_start, scheduled_end, event_ref,
+                        created_by_kind, completed_by_kind, status, position, created_at, updated_at, completed_at
                  FROM todos
                  WHERE id = ?1",
                 [todo_id],
@@ -335,7 +402,8 @@ impl Database {
 
     pub fn get_live_todos(&self, session_id: i64) -> Result<Vec<Todo>> {
         let mut statement = self.connection.prepare(
-            "SELECT id, session_id, title, notes, repo, created_by_kind, completed_by_kind, status, position, created_at, updated_at, completed_at
+            "SELECT id, session_id, title, notes, repo, due_at, scheduled_start, scheduled_end, event_ref,
+                    created_by_kind, completed_by_kind, status, position, created_at, updated_at, completed_at
              FROM todos
              WHERE session_id = ?1
              ORDER BY position ASC",
@@ -347,7 +415,8 @@ impl Database {
     pub fn get_todo(&self, todo_id: i64) -> Result<Todo> {
         self.connection
             .query_row(
-                "SELECT id, session_id, title, notes, repo, created_by_kind, completed_by_kind, status, position, created_at, updated_at, completed_at
+                "SELECT id, session_id, title, notes, repo, due_at, scheduled_start, scheduled_end, event_ref,
+                        created_by_kind, completed_by_kind, status, position, created_at, updated_at, completed_at
                  FROM todos WHERE id = ?1",
                 [todo_id],
                 map_todo,
@@ -381,7 +450,7 @@ impl Database {
 }
 
 pub(crate) fn map_todo(row: &rusqlite::Row<'_>) -> rusqlite::Result<Todo> {
-    let status = match row.get::<_, String>(7)?.as_str() {
+    let status = match row.get::<_, String>(11)?.as_str() {
         "done" => TodoStatus::Done,
         _ => TodoStatus::Open,
     };
@@ -392,16 +461,20 @@ pub(crate) fn map_todo(row: &rusqlite::Row<'_>) -> rusqlite::Result<Todo> {
         title: row.get(2)?,
         notes: row.get(3)?,
         repo: row.get(4)?,
-        created_by_kind: TodoActorKind::from_db(&row.get::<_, String>(5)?),
+        due_at: row.get(5)?,
+        scheduled_start: row.get(6)?,
+        scheduled_end: row.get(7)?,
+        event_ref: row.get(8)?,
+        created_by_kind: TodoActorKind::from_db(&row.get::<_, String>(9)?),
         completed_by_kind: row
-            .get::<_, Option<String>>(6)?
+            .get::<_, Option<String>>(10)?
             .as_deref()
             .map(TodoActorKind::from_db),
         status,
-        position: row.get(8)?,
-        created_at: row.get(9)?,
-        updated_at: row.get(10)?,
-        completed_at: row.get(11)?,
+        position: row.get(12)?,
+        created_at: row.get(13)?,
+        updated_at: row.get(14)?,
+        completed_at: row.get(15)?,
     })
 }
 

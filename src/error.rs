@@ -50,6 +50,10 @@ pub enum AppError {
     HistoricalRevisionReadOnly,
     #[error("cannot start timer because another timer is active")]
     ActivePomodoroExists,
+    #[error("no active timer")]
+    NoActivePomodoro,
+    #[error("invalid timestamp: {0}")]
+    InvalidTimestamp(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }

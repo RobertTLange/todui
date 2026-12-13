@@ -10,6 +10,8 @@ All notable changes to this project will be documented in this file.
 - `todui session rename <NAME> --to <NEW>` renames a session, keeping its tag, repo, todos and history, and prints the new name.
 - `todui notes` prints the overview's general notes; `--set <TEXT>` replaces and `--clear` removes them.
 - `todui move <ID> --to <N>` moves a todo to a 1-based position in its session (clamped to the session), shifting the todos in between and recording a revision.
+- `todui add` and `todui edit` now accept optional scheduling fields (`--due`, `--start`, `--end`, `--event-ref` and `--clear-*` flags), stored in DB v7 and included in `todui list --json`.
+- `todui pomodoro <status|start|pause|resume|complete|cancel> [--json]` controls the built-in Pomodoro timer from CLI/apps (with optional `--session` and `--todo` linking), and `todui list --json` now exposes the active `pomodoro` run.
 - The overview TUI's New Session modal now autocompletes existing session names, including completed sessions hidden from the overview, and can resume those sessions instead of creating duplicates.
 
 ### Fixed

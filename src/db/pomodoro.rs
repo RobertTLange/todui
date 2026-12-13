@@ -1,7 +1,7 @@
 use rusqlite::{OptionalExtension, params};
 
 use crate::db::Database;
-use crate::domain::pomodoro::{PomodoroKind, PomodoroRun, PomodoroState};
+use crate::domain::pomodoro::{PomodoroKind, PomodoroRun, PomodoroState, remaining_seconds};
 use crate::error::{AppError, Result};
 
 impl Database {
@@ -19,10 +19,44 @@ impl Database {
             .map_err(AppError::from)
     }
 
+    /// Returns the active pomodoro, auto-completing it first if a running timer has elapsed.
+    pub fn resolve_active_pomodoro(&mut self, now: i64) -> Result<Option<PomodoroRun>> {
+        let Some(run) = self.get_active_pomodoro()? else {
+            return Ok(None);
+        };
+        if run.state == PomodoroState::Running && remaining_seconds(&run, now) == 0 {
+            self.complete_pomodoro(run.id, now)?;
+            return Ok(None);
+        }
+        Ok(Some(run))
+    }
+
+    pub fn get_session_slug_by_id(&self, session_id: i64) -> Result<Option<String>> {
+        self.connection
+            .query_row(
+                "SELECT slug FROM sessions WHERE id = ?1",
+                [session_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(AppError::from)
+    }
+
     pub fn start_pomodoro(
         &mut self,
         kind: PomodoroKind,
         planned_seconds: i64,
+        now: i64,
+    ) -> Result<PomodoroRun> {
+        self.start_pomodoro_linked(kind, planned_seconds, None, None, now)
+    }
+
+    pub fn start_pomodoro_linked(
+        &mut self,
+        kind: PomodoroKind,
+        planned_seconds: i64,
+        session_id: Option<i64>,
+        todo_id: Option<i64>,
         now: i64,
     ) -> Result<PomodoroRun> {
         let transaction = self.connection.transaction()?;
@@ -30,13 +64,7 @@ impl Database {
             "INSERT INTO pomodoro_runs (
                 session_id, todo_id, kind, state, planned_seconds, started_at, paused_at, accumulated_pause, ended_at, updated_at
              ) VALUES (?1, ?2, ?3, 'running', ?4, ?5, NULL, 0, NULL, ?5)",
-            params![
-                Option::<i64>::None,
-                Option::<i64>::None,
-                kind.as_str(),
-                planned_seconds,
-                now
-            ],
+            params![session_id, todo_id, kind.as_str(), planned_seconds, now],
         );
         match insert {
             Ok(_) => {}
